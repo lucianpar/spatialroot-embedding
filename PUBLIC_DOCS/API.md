@@ -70,6 +70,8 @@ int main() {
 
 ## Lifecycle
 
+### Hardware Device Mode (default)
+
 Call methods in this order:
 
 1. `configureEngine()`
@@ -81,6 +83,30 @@ Call methods in this order:
 While running, call `update()`, `queryStatus()`, and `consumeDiagnostics()` regularly from the main thread. `shutdown()` is always safe and is terminal for that session instance.
 
 `configureRuntime()` is safe both before and after `start()`. Direct setters such as `setMasterGainDb()` and `setDbapFocus()` may also be used to update live runtime state.
+
+### Internal Host Bus Mode
+
+For hosts that own the audio device themselves (e.g. Unreal, Unity, game engines), use the Internal Host Bus path instead of `start()`. The host pulls rendered PCM directly without Spatial Root opening a hardware device.
+
+```cpp
+session.configureEngine(options);
+session.loadScene(scene);
+session.applyLayout(layout);
+session.configureRuntime(params);
+
+session.setAudioOutputMode(AudioOutputMode::InternalHostBus);
+session.prepareInternalHostBus({48000.0, 512, hostChannels, true});
+
+while (hostAudioIsRunning)
+{
+    session.renderHostBlock(hostBuffer, 512, hostChannels);
+}
+
+session.shutdownInternalHostBus();
+session.shutdown();
+```
+
+Hardware Device and Internal Host Bus cannot run simultaneously. `getRequiredOutputChannelCount()` returns the channel count the active layout requires; use it to configure `hostChannels` or detect mismatches before the render loop. `getLastWarning()` returns a non-fatal warning string when a channel mismatch is handled automatically.
 
 ## Core Types
 
@@ -110,6 +136,26 @@ Exactly one source mode must be provided.
 | --- | --- | --- |
 | `layoutPath` | `std::string` | Path to the speaker layout JSON file |
 | `remapCsvPath` | `std::string` | Deprecated internal scaffolding; public callers should leave this empty |
+
+### `AudioOutputMode`
+
+Selects the audio output path before calling `prepareInternalHostBus()` or `start()`.
+
+| Value | Meaning |
+| --- | --- |
+| `HardwareDevice` | Default. Spatial Root opens and owns the audio device via AlloLib `AudioIO`. |
+| `InternalHostBus` | Spatial Root renders into a host-owned buffer. No hardware device is opened. |
+
+### `HostBusConfig`
+
+Passed to `prepareInternalHostBus()` to describe the host's audio block contract.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `sampleRate` | `double` | Host sample rate in Hz. Must match the configured `EngineOptions::sampleRate`. |
+| `blockSize` | `int` | Frames per `renderHostBlock()` call. Must match `EngineOptions::bufferSize`. |
+| `numChannels` | `int` | Number of output channels the host will provide. |
+| `interleaved` | `bool` | Must be `true`; only interleaved output is supported in this version. |
 
 ### `RuntimeParams`
 
@@ -186,6 +232,12 @@ If `containsAudio.json` is present, it is the preferred source-to-file mapping c
 | `consumeDiagnostics()` | Returns and clears pending relocation or cluster events |
 | `getLastError()` | Returns the last synchronous failure string |
 | `getFailureDiagnostics()` | Returns the last startup-stage diagnostic block |
+| `setAudioOutputMode(AudioOutputMode)` | Selects hardware device or internal host bus; must be called before `start()` or `prepareInternalHostBus()` |
+| `prepareInternalHostBus(const HostBusConfig&)` | Configures the internal host bus without opening a device; call instead of `start()` in host-pull mode |
+| `renderHostBlock(float* interleavedOutput, int numFrames, int numChannels)` | Runs one render block into the host-provided buffer; zero-fills on error |
+| `shutdownInternalHostBus()` | Releases internal host bus state; call before `shutdown()` when in host-pull mode |
+| `getRequiredOutputChannelCount()` | Returns the output channel count required by the active layout |
+| `getLastWarning()` | Returns the most recent non-fatal warning string (e.g. channel mismatch during `renderHostBlock()`) |
 | `shutdown()` | Stops audio and releases session resources |
 
 ## Status And Diagnostics
@@ -201,6 +253,15 @@ If `containsAudio.json` is present, it is the preferred source-to-file mapping c
 `consumeDiagnostics()` is the event surface for render-bus and device-bus relocation or dominant-cluster changes.
 
 `getFailureDiagnostics()` returns a structured block for the most recent failed `loadScene()`, `applyLayout()`, or `start()` call. It is intended for logs and embedding-host diagnostics panels.
+
+## Host Render Bus — Channel Mismatch Behavior
+
+`renderHostBlock()` handles channel count mismatches between the host buffer and the layout-required channel count:
+
+- **Host channels < required layout channels:** only the first `hostChannels` are rendered. A warning is stored in `getLastWarning()`.
+- **Host channels > required layout channels:** the required channels are rendered; extra host channels are zero-filled. A warning is stored.
+
+The host **must** match `sampleRate` and `blockSize` with the configured `EngineSession` values. Use `getRequiredOutputChannelCount()` before the render loop to detect and handle mismatches explicitly.
 
 ## Embedding With CMake
 

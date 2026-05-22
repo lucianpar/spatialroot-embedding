@@ -25,6 +25,8 @@
 | `RuntimeParams` | Initial gain/focus/mix values passed at configure time |
 | `EngineStatus` | Side-effect-free snapshot of current state (playhead, CPU load, masks, RMS, xruns, backend/sample-rate status) |
 | `DiagnosticEvents` | Relocation and cluster-change event flags + bitmask pairs; consumed once per call |
+| `AudioOutputMode` | Enum selecting hardware device (`HardwareDevice`) vs internal host pull bus (`InternalHostBus`) |
+| `HostBusConfig` | Block contract for the internal host bus: `sampleRate`, `blockSize`, `numChannels`, `interleaved` |
 
 > **Note:** All structs are global (outside any namespace) to avoid polluting public interfaces with internal legacy types.
 
@@ -123,6 +125,12 @@ The engine enforces a strict, linear initialization sequence:
 | `update()` | — | Should be called from the main thread / host loop. Currently retained for API stability. |
 | `queryStatus() -> EngineStatus` | — | Lock-free snapshot. No state mutation. |
 | `consumeDiagnostics() -> DiagnosticEvents` | — | Atomically exchanges event flags. Clears them on read. |
+| `setAudioOutputMode(AudioOutputMode)` | `mConfig.audioOutputMode` | Must be called before `start()` or `prepareInternalHostBus()`. |
+| `prepareInternalHostBus(const HostBusConfig&)` | allocates internal host bus IO buffer | Replaces `start()` in host-pull mode. Does not open a hardware device. |
+| `renderHostBlock(float*, int, int)` | — | Runs per-block render pipeline into the provided interleaved buffer. Zero-fills on error. |
+| `shutdownInternalHostBus()` | clears host bus prepared state | Call before `shutdown()` when using InternalHostBus mode. |
+| `getRequiredOutputChannelCount()` | — | Returns the output channel count derived from the active layout. |
+| `getLastWarning()` | — | Returns the last non-fatal warning string (e.g. channel mismatch during `renderHostBlock()`). |
 | `shutdown()` | — | Terminal. Destroy and recreate `EngineSession` to restart. |
 
 **Runtime setters (direct C++ control — no OSC required; no OSC sync on individual setters):**
@@ -177,6 +185,8 @@ Violating this sequence **will** cause deadlocks on macOS CoreAudio and ASIO:
 3. `mBackend->shutdown()` + `mBackend.reset()` — halt audio callback gracefully
 4. `mStreaming->shutdown()` + `mStreaming.reset()` — release disk I/O and memory buffers
 
+**Internal Host Bus mode:** call `shutdownInternalHostBus()` before `shutdown()` to clear the host bus prepared state. No extra shutdown sequencing is required beyond that — there is no hardware device to drain.
+
 `mPose`, `mSpatializer`, `mOutputRemap`, and `mSceneData` are destroyed implicitly via `unique_ptr` when `EngineSession` is destructed. They hold no OS-level resources.
 
 ### Explicit Exclusions
@@ -224,6 +234,7 @@ AlloLib parameters bind to internal memory topologies — exposing them directly
 2. **Restartable Stop/Seek is Unsafe:** Ring buffers and ADM block-streamers hold state that cannot be flushed atomically. Transport is strictly `setPaused(bool)`.
 3. **OSC Ownership:** `mParamServer` cannot be shared with the host. Must be spun up and torn down inside `EngineSession` to guarantee valid AlloLib parameter scoping.
 4. **Shutdown Sequence:** `mParamServer->stopServer()` → `mOscParams.reset()` → `mBackend->shutdown()` → `mStreaming->shutdown()` — any other order **will** deadlock on CoreAudio/ASIO.
+5. **Hardware / Host Bus Mutual Exclusion:** `AudioOutputMode::HardwareDevice` and `AudioOutputMode::InternalHostBus` cannot run simultaneously. Attempting to call both `start()` and `prepareInternalHostBus()` on the same session is an error.
 
 ---
 
